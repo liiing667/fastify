@@ -615,6 +615,17 @@ You may access the `ip`, `ips`, `host` and `protocol` values on the
 > security-sensitive decisions without explicit validation. Custom trust
 > functions must validate the `address` argument; hop-count-only checks such as
 > `hop < 1` are unsafe when the Fastify origin can be reached directly.
+>
+> The trust verdict of a connection is evaluated once from its immediate socket
+> peer and then cached **per connection**. Every request served over the same
+> keep-alive connection therefore shares one stable proxy-chain conclusion, even
+> while the reverse proxy topology is being reconfigured (hot switch) or the
+> gateway restarts: a new connection always starts with its own independent
+> state and can never reuse another connection's verdict. A connection whose
+> immediate peer is not a trusted proxy is treated as a direct client and its
+> `X-Forwarded-Host`/`X-Forwarded-Proto` headers are ignored (fail closed), so
+> an external client cannot make itself look like an internal source by
+> spoofing forwarded headers.
 
 ```js
 fastify.get('/', (request, reply) => {

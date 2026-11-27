@@ -318,3 +318,126 @@ test('trust proxy does not trust x-forwarded-host/proto when socket is null', t 
   t.assert.strictEqual(request.host, 'real.test', 'falls back to host header')
   t.assert.strictEqual(request.protocol, undefined, 'does not trust x-forwarded-proto')
 })
+
+test('trust proxy keeps one trust verdict per connection across pipelined requests', t => {
+  t.plan(6)
+
+  const TpRequest = buildRequest(Request, ['10.0.0.0/8'])
+  // One keep-alive socket: every request served over it must reuse the same
+  // connection-level trust verdict even if later requests carry other headers.
+  const socket = { remoteAddress: '10.0.0.9' }
+
+  const first = {
+    method: 'GET',
+    url: '/',
+    socket,
+    headers: {
+      host: 'gateway.internal',
+      'x-forwarded-for': '198.51.100.1',
+      'x-forwarded-host': 'tenant-a.internal',
+      'x-forwarded-proto': 'https'
+    }
+  }
+  const request1 = new TpRequest('id', 'params', first, 'query', 'log')
+  t.assert.strictEqual(request1.host, 'tenant-a.internal', 'first request trusts the forwarded host')
+  t.assert.strictEqual(request1.protocol, 'https', 'first request trusts the forwarded protocol')
+
+  const second = {
+    method: 'GET',
+    url: '/callback',
+    socket,
+    headers: {
+      host: 'gateway.internal',
+      'x-forwarded-for': '198.51.100.2',
+      'x-forwarded-host': 'tenant-b.internal',
+      'x-forwarded-proto': 'http'
+    }
+  }
+  const request2 = new TpRequest('id', 'params', second, 'query', 'log')
+  // The trust level of the connection cannot flip: the second request is still
+  // handled through the trusted proxy chain attached to this socket.
+  t.assert.strictEqual(request2.host, 'tenant-b.internal', 'connection stays trusted on the next request')
+  t.assert.strictEqual(request2.protocol, 'http', 'per-message forwarded proto is still read on a trusted connection')
+  t.assert.strictEqual(request2.ip, '198.51.100.2', 'address chain is resolved for the new request')
+  t.assert.deepStrictEqual(request2.ips, ['10.0.0.9', '198.51.100.2'])
+})
+
+test('trust proxy never shares a trust verdict between different connections', t => {
+  t.plan(8)
+
+  const TpRequest = buildRequest(Request, ['10.0.0.0/8'])
+
+  // A trusted proxy connection (e.g. established before a topology change).
+  const trustedSocket = { remoteAddress: '10.0.0.9' }
+  const trustedReq = {
+    method: 'GET',
+    url: '/',
+    socket: trustedSocket,
+    headers: {
+      host: 'gateway.internal',
+      'x-forwarded-host': 'tenant-a.internal',
+      'x-forwarded-proto': 'https'
+    }
+  }
+  const trustedRequest = new TpRequest('id', 'params', trustedReq, 'query', 'log')
+  t.assert.strictEqual(trustedRequest.host, 'tenant-a.internal')
+  t.assert.strictEqual(trustedRequest.protocol, 'https')
+
+  // A new, direct connection from an external client after the gateway
+  // restart/topology switch. It must evaluate its own peer and fail closed,
+  // regardless of the verdict cached for any other connection.
+  const untrustedSocket = { remoteAddress: '203.0.113.66' }
+  const untrustedReq = {
+    method: 'GET',
+    url: '/admin/callback',
+    socket: untrustedSocket,
+    headers: {
+      host: 'gateway.internal',
+      // attacker tries to look like the internal proxy chain
+      'x-forwarded-for': '10.0.0.9, 198.51.100.1',
+      'x-forwarded-host': 'tenant-admin.internal',
+      'x-forwarded-proto': 'https'
+    }
+  }
+  const untrustedRequest = new TpRequest('id', 'params', untrustedReq, 'query', 'log')
+  t.assert.strictEqual(untrustedRequest.host, 'gateway.internal', 'spoofed forwarded host is rejected')
+  t.assert.strictEqual(untrustedRequest.hostname, 'gateway.internal')
+  t.assert.strictEqual(untrustedRequest.protocol, 'http', 'spoofed forwarded proto is rejected')
+  t.assert.strictEqual(untrustedRequest.ip, '203.0.113.66', 'ip stays the real peer address')
+  t.assert.deepStrictEqual(untrustedRequest.ips, ['203.0.113.66'], 'ips stays the real peer address')
+
+  // The previously trusted connection is unaffected by the new connection.
+  t.assert.strictEqual(trustedRequest.host, 'tenant-a.internal', 'trusted connection keeps its own verdict')
+})
+
+test('trust proxy evaluates the trust verdict once per connection', t => {
+  t.plan(4)
+
+  let evaluations = 0
+  const trustProxy = (address, hop) => {
+    evaluations++
+    return hop === 0 && address === '10.0.0.9'
+  }
+  const TpRequest = buildRequest(Request, trustProxy)
+  const socket = { remoteAddress: '10.0.0.9' }
+
+  const req = {
+    method: 'GET',
+    url: '/',
+    socket,
+    headers: {
+      host: 'gateway.internal',
+      'x-forwarded-for': '198.51.100.1',
+      'x-forwarded-host': 'tenant-a.internal',
+      'x-forwarded-proto': 'https'
+    }
+  }
+  const request = new TpRequest('id', 'params', req, 'query', 'log')
+
+  // Repeated getter access on the same request must not re-evaluate the peer
+  // trust function, and all getters share the cached connection verdict.
+  t.assert.strictEqual(request.host, 'tenant-a.internal')
+  t.assert.strictEqual(request.protocol, 'https')
+  t.assert.strictEqual(request.host, 'tenant-a.internal')
+  t.assert.strictEqual(evaluations, 1, 'trust function is evaluated a single time for the connection')
+})
