@@ -1032,6 +1032,117 @@ test('reply.header does not mutate a set-cookie array passed by the caller', asy
   t.assert.deepStrictEqual(cookies, ['one'])
 })
 
+test('reply.getHeader and reply.getHeaders return set-cookie snapshots', async t => {
+  t.plan(4)
+
+  const fastify = Fastify()
+  t.after(() => fastify.close())
+
+  fastify.get('/headers', function (req, reply) {
+    reply.header('set-cookie', ['sid=old'])
+
+    const cookies = reply.getHeader('set-cookie')
+    cookies.push('sid=header-added')
+    t.assert.deepStrictEqual(reply.getHeader('set-cookie'), ['sid=old'])
+
+    const headers = reply.getHeaders()
+    headers['set-cookie'].push('sid=headers-added')
+    t.assert.deepStrictEqual(reply.getHeader('set-cookie'), ['sid=old'])
+
+    t.assert.notStrictEqual(
+      reply.getHeader('set-cookie'),
+      reply.getHeader('set-cookie')
+    )
+
+    reply.send({})
+  })
+
+  const res = await fastify.inject('/headers')
+  t.assert.deepStrictEqual(res.headers['set-cookie'], ['sid=old'])
+})
+
+test('reply.removeHeader drops stale set-cookie snapshots but keeps new entries', async t => {
+  t.plan(3)
+
+  const defaults = ['sid=old', 'theme=dark']
+  const fastify = Fastify()
+  t.after(() => fastify.close())
+
+  fastify.get('/headers', function (req, reply) {
+    reply.header('set-cookie', defaults)
+
+    const cookies = reply.getHeader('set-cookie')
+    // A downstream middleware rotates the session by rewriting the array it
+    // read earlier and then writes the same array back.
+    cookies[0] = 'sid=new'
+    reply.removeHeader('set-cookie')
+    t.assert.deepStrictEqual(cookies, ['sid=new', 'theme=dark'])
+    reply.header('set-cookie', cookies)
+    reply.send({})
+  })
+
+  const res = await fastify.inject('/headers')
+  t.assert.deepStrictEqual(res.headers['set-cookie'], ['sid=new', 'theme=dark'])
+  t.assert.deepStrictEqual(defaults, ['sid=old', 'theme=dark'])
+})
+
+test('reply.headers does not duplicate set-cookie values read from getHeaders', async t => {
+  t.plan(2)
+
+  const fastify = Fastify()
+  t.after(() => fastify.close())
+
+  fastify.get('/headers', function (req, reply) {
+    reply.header('set-cookie', ['sid=old', 'theme=dark'])
+    const headers = reply.getHeaders()
+    reply.headers(headers)
+    reply.send({})
+  })
+
+  const res = await fastify.inject('/headers')
+  t.assert.deepStrictEqual(res.headers['set-cookie'], ['sid=old', 'theme=dark'])
+  t.assert.deepStrictEqual(
+    (await fastify.inject('/headers')).headers['set-cookie'],
+    ['sid=old', 'theme=dark']
+  )
+})
+
+test('concurrent session rotation gives every response its own cookie', async t => {
+  const count = 10
+  t.plan(count + 1)
+
+  const defaults = ['sid=old']
+  const fastify = Fastify()
+  t.after(() => fastify.close())
+
+  fastify.addHook('onSend', async function (req, reply, payload) {
+    const cookies = reply.getHeader('set-cookie')
+    reply.removeHeader('set-cookie')
+    cookies.push(`sid=${req.id}`)
+    reply.header('set-cookie', cookies)
+    return payload
+  })
+
+  fastify.get('/headers', function (req, reply) {
+    reply.header('set-cookie', defaults).send({ id: req.id })
+  })
+
+  const responses = await Promise.all(
+    Array.from({ length: count }, () => fastify.inject('/headers'))
+  )
+
+  for (let i = 0; i !== responses.length; ++i) {
+    const body = responses[i].json()
+    t.assert.deepStrictEqual(
+      responses[i].headers['set-cookie'],
+      [`sid=${body.id}`],
+      'each response only carries its own session cookie'
+    )
+  }
+
+  t.assert.deepStrictEqual(defaults, ['sid=old'])
+})
+
 test('reply.hasHeader returns correct values', async t => {
   t.plan(2)
 

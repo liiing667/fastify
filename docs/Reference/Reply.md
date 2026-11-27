@@ -710,12 +710,18 @@ reply.header('x-foo', 'foo') // setHeader: key, value
 reply.getHeader('x-foo') // 'foo'
 ```
 
+Array values, such as `set-cookie`, are returned as a snapshot. Mutating the
+returned array does not modify the reply headers.
+
 ##### .getHeaders()
 <a id="getHeaders"></a>
 
 Gets a shallow copy of all current response headers, including those set via the
 raw `http.ServerResponse`. Note that headers set via Fastify take precedence
 over those set via `http.ServerResponse`.
+
+Array values, such as `set-cookie`, are copied as well, so mutating an array in
+the returned object does not modify the reply headers.
 
 ```js
 reply.header('x-foo', 'foo')
@@ -738,6 +744,11 @@ reply.header('x-foo', 'foo')
 reply.removeHeader('x-foo')
 reply.getHeader('x-foo') // undefined
 ```
+
+This also removes the header from the raw `http.ServerResponse`. Array values
+that were previously returned by `.getHeader()` or `.getHeaders()` are
+invalidated, so writing such a snapshot back later cannot resurrect a removed
+`set-cookie` value.
 
 ##### .callNotFound()
 <a id="call-not-found"></a>
