@@ -135,6 +135,45 @@ test('trust proxy number ignores forwarded headers', async t => {
   })
 })
 
+test('trust proxy number cannot be spoofed with a forged X-Forwarded-For chain', async t => {
+  // Regression: numeric (hop-count-only) trust used to decrement by actual hop
+  // count, so a direct client could pick an arbitrary request.ip by supplying
+  // enough X-Forwarded-For entries. Numeric trust must now fail closed and
+  // always derive the client from the socket remote address instead.
+  const cases = [
+    { trustProxy: 1, xff: '1.1.1.1' },
+    { trustProxy: 2, xff: '1.1.1.1' },
+    { trustProxy: 2, xff: '9.9.9.9, 8.8.8.8' },
+    { trustProxy: 3, xff: '9.9.9.9, 8.8.8.8, 7.7.7.7' }
+  ]
+  t.plan(cases.length * 4)
+
+  for (const { trustProxy, xff } of cases) {
+    const app = fastify({ trustProxy })
+    t.after(() => app.close())
+
+    app.get('/', function (req, reply) {
+      t.assert.strictEqual(req.ip, '203.0.113.7', `n=${trustProxy}: ip stays the socket address`)
+      t.assert.deepStrictEqual(req.ips, ['203.0.113.7'], `n=${trustProxy}: ips stays the socket address`)
+      t.assert.strictEqual(req.host, 'app.example.com', `n=${trustProxy}: host ignores x-forwarded-host`)
+      t.assert.strictEqual(req.protocol, 'http', `n=${trustProxy}: protocol ignores x-forwarded-proto`)
+      reply.code(200).send()
+    })
+
+    await app.inject({
+      method: 'GET',
+      url: '/',
+      remoteAddress: '203.0.113.7',
+      headers: {
+        host: 'app.example.com',
+        'x-forwarded-for': xff,
+        'x-forwarded-host': 'evil.com',
+        'x-forwarded-proto': 'https'
+      }
+    })
+  }
+})
+
 test('trust proxy IP addresses', async t => {
   t.plan(8)
   const app = fastify({
